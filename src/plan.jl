@@ -122,6 +122,10 @@ Generic options (every AbstractNFFTs implementation): `reltol` (default 1e-8), `
 * `measure`: `true` times the four parameter sets of lowest predicted cost at plan
   time (transform and adjoint) and keeps the fastest; the cost model cannot see how fast the FFT
   is for a particular grid size
+* `frames`: number of frames with nodes of their own (default 1). `k` holds the nodes of the
+  frames one after the other, `(d, J·frames)`, and the batch dimensions after `dims` run over the
+  frames slowest (their product a multiple of `frames`): with `N = (C, Nx, Ny, F)` and `dims = 2:3`,
+  image `[c, :, :, t]` is transformed at nodes `k[:, (t-1)J+1:tJ]` and the output is `(C, J, F)`.
 
 Nodes in [−1, 1] are folded into [−1/2, 1/2] (the NFFT is 1-periodic in each node coordinate), so a
 trajectory slightly beyond the edge needs no clipping; `nodes(p)` returns the folded nodes.
@@ -147,10 +151,10 @@ NFFTPlan(k::AbstractMatrix, N::NTuple{D,Int}, g::GenericOptions; kwargs...) wher
   fast_plan(NFFTPlan, k, N, g; kwargs...)
 
 function make_core(::Type{<:NFFTPlan}, k, Nd, kernel::KernelEntry, ::Type{T}, fft, tilesize, gridsize, nthreads,
-                   storage, L1, L3) where {T}
+                   storage, L1, L3; frames=1) where {T}
   Ñ = plan_grid(kernel, Nd, gridsize)
   φ = window_function(kernel)
-  storage <: Array || return device_core(storage, k, Nd, Ñ, kernel.W, φ, T, nthreads, L1, L3)
+  storage <: Array || return device_core(storage, k, Nd, Ñ, kernel.W, φ, T, nthreads, L1, L3; frames)
   c = NFFTCore(k, Nd, Ñ, kernel.W, φ, T, fft, tilesize, nthreads)
   ABLATION[] === ABLATION_DEFAULT ? c : ablated_core(c, k)
 end

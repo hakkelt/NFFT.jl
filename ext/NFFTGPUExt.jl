@@ -62,19 +62,27 @@ struct Subproblems{D,P}
   B::NTuple{D,Int}
   nb::NTuple{D,Int}
   bstr::NTuple{D,Int}
+  n::Int                    # subproblems per frame (the lists hold n per frame)
   start::P
   count::P
   bin::P
 end
 
+# Frames with nodes of their own (option `frames`): the nodes, tile pointers and subproblems of the
+# F frames are stored one after the other (J nodes, prod(nt) + 1 tile pointers and `subs.n`
+# subproblems per frame), and transform l = (a, b) uses frame (b − 1) ÷ per, 0-based. One frame:
+# per ≥ L3, so every transform uses frame 0.
 struct Nodes{K,O,S,P,TL,SP}
   W::Int
   kernel::K
-  offs::O                    # (D, J) Int32: index of support point 0 in the padded grid, minus 1
-  ss::S                      # (D, J) fractional coordinates s = 2t − 1 in T
-  perm::P                    # binned order → input index
+  offs::O                    # (D, J·F) Int32: index of support point 0 in the padded grid, minus 1
+  ss::S                      # (D, J·F) fractional coordinates s = 2t − 1 in T
+  perm::P                    # binned order → input index within the frame
   tiles::TL                  # Tiles: adjoint resampling by tiles
   subs::SP                   # Subproblems: by subproblems; both nothing: by atomic additions
+  F::Int                     # frames
+  J::Int                     # nodes per frame
+  per::Int                   # trailing batch slices per frame
 end
 
 col_strides(n) = (s = 1; map(x -> (r = s; s *= x; r), n))
@@ -147,8 +155,11 @@ end
 # backends that execute kernels as CPU loops (JLArrays in the tests) do not.
 use_tiles(backend) = true
 
-# Nodes k (CPU) on a periodic grid of Ñ points per dimension (`gridpos`), padded grid of size P.
-function Nodes(storage, k::Matrix, Ñ::NTuple{D,Int}, P::NTuple{D,Int}, W, φ, ::Type{T}) where {D,T}
+# Nodes k (CPU) on a periodic grid of Ñ points per dimension (`gridpos`), padded grid of size P; with
+# `frames` > 1 the columns of k are the nodes of the frames one after the other, and each frame
+# covers `per` trailing batch slices.
+function Nodes(storage, k::Matrix, Ñ::NTuple{D,Int}, P::NTuple{D,Int}, W, φ, ::Type{T}; frames=1,
+               per=typemax(Int)) where {D,T}
   K = NFFT.make_kernel(φ, W, T)
   # binned order: work-items with neighbouring indices touch neighbouring parts of the grid
   gpu = use_tiles(KA.get_backend(storage(Int32[])))
@@ -157,10 +168,16 @@ function Nodes(storage, k::Matrix, Ñ::NTuple{D,Int}, P::NTuple{D,Int}, W, φ, :
   Bt = BC === nothing ? nothing : first(BC)
   B = something(Bs, Bt, ntuple(_ -> D == 1 ? 1024 : 16, D))
   nt = cld.(P, B)
-  offs, ss, perm, tileptr = bin_nodes(k, Ñ, W, T, B, nt)
-  tiles = Bt === nothing ? nothing : Tiles(B, nt, col_strides(nt), col_strides(B), last(BC), storage(Int32.(tileptr)))
-  subs = Bs === nothing ? nothing : subproblems(storage, B, nt, tileptr)
-  Nodes(W, K, storage(offs), storage(ss), storage(perm), tiles, subs)
+  J = size(k, 2) ÷ frames
+  binned = [bin_nodes(k[:, (f - 1) * J + 1:f * J], Ñ, W, T, B, nt) for f in 1:frames]
+  offs = reduce(hcat, [b[1] for b in binned]); ss = reduce(hcat, [b[2] for b in binned])
+  perm = reduce(vcat, [b[3] for b in binned])
+  # tile pointers into the nodes of all frames
+  ptrs = [b[4] .+ (f - 1) * J for (f, b) in enumerate(binned)]
+  tiles = Bt === nothing ? nothing :
+    Tiles(B, nt, col_strides(nt), col_strides(B), last(BC), storage(Int32.(reduce(vcat, ptrs))))
+  subs = Bs === nothing ? nothing : subproblems(storage, B, nt, ptrs)
+  Nodes(W, K, storage(offs), storage(ss), storage(perm), tiles, subs, frames, J, per)
 end
 
 # Support offsets and fractional positions of the nodes, sorted (stably, by counting) by the bin of
@@ -204,12 +221,21 @@ function bin_nodes(k, Ñ::NTuple{D,Int}, W, ::Type{T}, B::NTuple{D,Int}, nt::NTu
   offs_s, ss_s, perm, binptr
 end
 
-function subproblems(storage, B, nb, binptr)
-  start = Int32[]; count = Int32[]; bin = Int32[]
-  for t in 1:prod(nb), q in binptr[t]:SUB_MAX:binptr[t+1]-1
-    push!(start, q); push!(count, min(SUB_MAX, binptr[t+1] - q)); push!(bin, t)
+# The subproblems of every frame (bin pointers `ptrs[f]`), each frame's list padded with empty ones to
+# the longest, so that the subproblem s of frame f is entry s + f·n.
+function subproblems(storage, B, nb, ptrs)
+  lists = map(ptrs) do binptr
+    start = Int32[]; count = Int32[]; bin = Int32[]
+    for t in 1:prod(nb), q in binptr[t]:SUB_MAX:binptr[t+1]-1
+      push!(start, q); push!(count, min(SUB_MAX, binptr[t+1] - q)); push!(bin, t)
+    end
+    start, count, bin
   end
-  Subproblems(B, nb, col_strides(nb), storage(start), storage(count), storage(bin))
+  n = maximum(l -> length(l[1]), lists)
+  pad(x, v) = [x; fill(Int32(v), n - length(x))]
+  start = reduce(vcat, [pad(l[1], 1) for l in lists]); count = reduce(vcat, [pad(l[2], 0) for l in lists])
+  bin = reduce(vcat, [pad(l[3], 1) for l in lists])
+  Subproblems(B, nb, col_strides(nb), n, storage(start), storage(count), storage(bin))
 end
 
 # Written out per dimension: through ntuple's closure the weights become a device function that
@@ -225,16 +251,18 @@ end
 @inline front(I, ::Val{D}) where {D} = ntuple(d -> I[d], Val(D))
 # batch index l = a + (b − 1)·L1
 @inline batch(l, L1) = ((l - 1) % L1 + 1, (l - 1) ÷ L1 + 1)
+# 0-based frame of the trailing batch index b
+@inline frame0(b, per) = (b - 1) ÷ per
 
 # One work-item per node and transform, the nodes of transform 1 first; `out` is (L1, J, L3), `g`
 # the padded grids (P points each, strides `str`) as one vector.
-@kernel function resample_kernel!(out, @Const(g), K, @Const(offs), @Const(ss), @Const(perm), J, L1, str, ng,
-                                  ::Val{D}, ::Val{W}) where {D,W}
+@kernel function resample_kernel!(out, @Const(g), K, @Const(offs), @Const(ss), @Const(perm), J, L1, per, str,
+                                  ng, ::Val{D}, ::Val{W}) where {D,W}
   r, l = split_batch(@index(Global, Linear), J)
-  q = Int(r) + 1
+  a, b = batch(l, L1)
+  q = Int(r) + 1 + frame0(b, per) * J
   ws = node_weights(K, ss, q, Val(D))
   base = sum(ntuple(d -> @inbounds(offs[d, q]) * str[d], Val(D)))
-  a, b = batch(l, L1)
   @inbounds out[a, perm[q], b] = gather(g, (l - 1) * ng, base, ws, str, Val(D), Val(W))
 end
 
@@ -255,12 +283,13 @@ end
 
 # `gr` is the padded grid as real numbers with a leading dimension (re, im) for complex grids, of
 # length 1 for real grids: atomic additions exist for real numbers only.
-@kernel function resample_adjoint_kernel!(gr, K, @Const(offs), @Const(ss), @Const(perm), @Const(vals), L1,
+@kernel function resample_adjoint_kernel!(gr, K, @Const(offs), @Const(ss), @Const(perm), @Const(vals), L1, J, per,
                                           ::Val{D}, ::Val{W}) where {D,W}
-  q, l = @index(Global, NTuple)
+  r, l = @index(Global, NTuple)
+  a, b = batch(l, L1)
+  q = r + frame0(b, per) * J
   ws = node_weights(K, ss, q, Val(D))
   off = node_offset(offs, q, Val(D))
-  a, b = batch(l, L1)
   v = @inbounds vals[a, perm[q], b]
   w1v = ws[1] .* v
   for It in CartesianIndices(ntuple(_ -> Base.OneTo(W), Val(D - 1)))
@@ -288,10 +317,11 @@ real_view(gp::AbstractArray{<:Real}) = reshape(gp, 1, size(gp)...)
 # work-items split the intersection of its support with the tile, and a barrier separates the nodes.
 # The tile is then written to the padded grid, which it covers exactly once. D = 2, 3.
 @kernel function adjoint_tile_kernel!(gp, K, @Const(offs), @Const(ss), @Const(perm),
-                                      @Const(vals), @Const(tileptr), nt, B, tstr, bstr, L1,
+                                      @Const(vals), @Const(tileptr), nt, B, tstr, bstr, L1, per,
                                       ::Val{D}, ::Val{W}, ::Val{S}, ::Val{C}, ::Type{T}) where {D,W,S,C,T}
   t, lb = batch(@index(Group, Linear), prod(nt))
   a0, b0 = batch(lb, L1)
+  toff = frame0(b0, per) * (prod(nt) + 1)
   li = @index(Local, Linear)
   gs = @groupsize()[1]
   bre = @localmem T (S,)
@@ -314,7 +344,7 @@ real_view(gp::AbstractArray{<:Real}) = reshape(gp, 1, size(gp)...)
       tn += cd * tstr[d]
     end
     ok || continue
-    q0 = Int(@inbounds tileptr[tn]); q1 = Int(@inbounds tileptr[tn+1]) - 1
+    q0 = Int(@inbounds tileptr[toff+tn]); q1 = Int(@inbounds tileptr[toff+tn+1]) - 1
     for qc in q0:C:q1
       cnt = min(C, q1 - qc + 1)
       @synchronize
@@ -387,11 +417,12 @@ end
 # the kernel 2.5× slower on Apple GPUs. The atomics are relaxed (`:monotonic`): with the default
 # sequential consistency Metal.jl fences every one, 4× slower.
 @kernel function adjoint_sub_kernel!(gv, K, @Const(offs), @Const(ss), @Const(perm), @Const(vals),
-                                     @Const(sstart), @Const(scount), @Const(sbin), nsub, nb, h, n, L1,
+                                     @Const(sstart), @Const(scount), @Const(sbin), nsub, nb, h, n, L1, per,
                                      ::Val{D}, ::Val{W}, ::Val{B}, ::Val{S}, ::Val{C}, ::Type{T}, ::Type{G},
                                      ::Type{A}, ::Val{WRAP}) where {D,W,B,S,C,T,G,A,WRAP}
-  s, l = batch(@index(Group, Linear), nsub)
+  sf, l = batch(@index(Group, Linear), nsub)
   a0, b0 = batch(l, L1)
+  s = sf + frame0(b0, per) * nsub
   li = Int32(@index(Local, Linear)) - Int32(1)
   gs = Int32(SUB_WORKGROUP)
   bre = @localmem A (S,)
@@ -489,11 +520,12 @@ end
 # then each work-item resamples nodes from the tile. Gathers from local memory are cheaper than from
 # the grid in global memory.
 @kernel function resample_sub_kernel!(vals, @Const(gv), K, @Const(offs), @Const(ss), @Const(perm),
-                                      @Const(sstart), @Const(scount), @Const(sbin), nsub, nb, h, n, L1,
+                                      @Const(sstart), @Const(scount), @Const(sbin), nsub, nb, h, n, L1, per,
                                       ::Val{D}, ::Val{W}, ::Val{B}, ::Val{S}, ::Type{T}, ::Type{G},
                                       ::Val{WRAP}) where {D,W,B,S,T,G,WRAP}
-  s, l = batch(@index(Group, Linear), nsub)
+  sf, l = batch(@index(Group, Linear), nsub)
   a0, b0 = batch(l, L1)
+  s = sf + frame0(b0, per) * nsub
   li = Int32(@index(Local, Linear)) - Int32(1)
   gs = Int32(SUB_WORKGROUP)
   tre = @localmem T (S,)
@@ -606,8 +638,8 @@ launch(backend, k, args...; ndrange) = prod(ndrange) == 0 || k(backend, WORKGROU
 
 # values (L1, J, L3) at the nodes from the padded grids gp
 function resample!(backend, nd::Nodes, vals, gp, L1, ::Val{D}) where {D}
-  P = size(gp)[1:D]; J = length(nd.perm)
-  launch(backend, resample_kernel!, vals, vec(gp), nd.kernel, nd.offs, nd.ss, nd.perm, J, L1,
+  P = size(gp)[1:D]; J = nd.J
+  launch(backend, resample_kernel!, vals, vec(gp), nd.kernel, nd.offs, nd.ss, nd.perm, J, L1, nd.per,
          strides_of(map(Int32, P), Val(D)), prod(P), Val(D), Val(nd.W); ndrange=J * size(gp, D + 1))
 end
 
@@ -619,12 +651,12 @@ function resample_periodic!(backend, nd::Nodes, vals, g, gp, W, L1, ::Val{D}) wh
     resample!(backend, nd, vals, gp, L1, Val(D))
     return vals
   end
-  nsub = length(sp.start)
+  nsub = sp.n
   nsub == 0 && return vals
   T = real(eltype(g))
   gv = eltype(g) <: Complex ? reinterpret(T, vec(g)) : vec(g)
   resample_sub_kernel!(backend, SUB_WORKGROUP)(vals, gv, nd.kernel, nd.offs, nd.ss, nd.perm, sp.start,
-    sp.count, sp.bin, nsub, map(Int32, sp.nb), Int32(halo(W)[1]), map(Int32, size(g)[1:D]), L1, Val(D),
+    sp.count, sp.bin, nsub, map(Int32, sp.nb), Int32(halo(W)[1]), map(Int32, size(g)[1:D]), L1, nd.per, Val(D),
     Val(nd.W), Val(sp.B), Val(prod(sp.B .+ nd.W)), T, eltype(g), Val(true);
     ndrange=nsub * size(g, D + 1) * SUB_WORKGROUP)
   vals
@@ -637,11 +669,11 @@ function resample_adjoint!(backend, nd::Nodes, gp, vals, L1, ::Val{D}) where {D}
     adjoint_sub!(backend, nd, gp, vals, L1, 0, Val(D), Val(false))
   elseif tl === nothing
     fill!(gp, 0)
-    launch(backend, resample_adjoint_kernel!, real_view(gp), nd.kernel, nd.offs, nd.ss, nd.perm, vals, L1,
-           Val(D), Val(nd.W); ndrange=(length(nd.perm), size(gp, D + 1)))
+    launch(backend, resample_adjoint_kernel!, real_view(gp), nd.kernel, nd.offs, nd.ss, nd.perm, vals, L1, nd.J,
+           nd.per, Val(D), Val(nd.W); ndrange=(nd.J, size(gp, D + 1)))
   else
     adjoint_tile_kernel!(backend, TILE_WORKGROUP)(gp, nd.kernel, nd.offs, nd.ss, nd.perm, vals, tl.tileptr,
-      tl.nt, tl.B, tl.tstr, tl.bstr, L1, Val(D), Val(nd.W), Val(prod(tl.B)), Val(tl.C), real(eltype(gp));
+      tl.nt, tl.B, tl.tstr, tl.bstr, L1, nd.per, Val(D), Val(nd.W), Val(prod(tl.B)), Val(tl.C), real(eltype(gp));
       ndrange=prod(tl.nt) * size(gp, D + 1) * TILE_WORKGROUP)
   end
   gp
@@ -657,12 +689,12 @@ end
 function adjoint_sub!(backend, nd, g, vals, L1, h, ::Val{D}, ::Val{WRAP}) where {D,WRAP}
   sp = nd.subs
   fill!(g, 0)
-  nsub = length(sp.start)
+  nsub = sp.n
   nsub == 0 && return g
   T = real(eltype(g))
   gv = eltype(g) <: Complex ? reinterpret(T, vec(g)) : vec(g)
   adjoint_sub_kernel!(backend, SUB_WORKGROUP)(gv, nd.kernel, nd.offs, nd.ss, nd.perm, vals, sp.start,
-    sp.count, sp.bin, nsub, map(Int32, sp.nb), Int32(h), map(Int32, size(g)[1:D]), L1, Val(D), Val(nd.W),
+    sp.count, sp.bin, nsub, map(Int32, sp.nb), Int32(h), map(Int32, size(g)[1:D]), L1, nd.per, Val(D), Val(nd.W),
     Val(sp.B), Val(prod(sp.B .+ nd.W)), Val(SUB_CHUNK), T, eltype(g), acc_type(T), Val(WRAP);
     ndrange=nsub * size(g, D + 1) * SUB_WORKGROUP)
   g
@@ -756,9 +788,9 @@ end
 # fft = false: a core for the resampling stages only (the spreading of the NNFFT), without FFT
 # grids, FFT plans and correction factors.
 function NFFT.device_core(storage::Type{<:AbstractGPUArray}, k::Matrix, N::NTuple{D,Int}, Ñ::NTuple{D,Int}, W, φ,
-                          ::Type{T}, nthreads, L1, L3; fft=true) where {D,T}
+                          ::Type{T}, nthreads, L1, L3; fft=true, frames=1) where {D,T}
   invphi = fft ? NFFT.inv_kernel_ft(φ, W, N, Ñ, T, nthreads) : ntuple(_ -> T[], D)
-  nd = Nodes(storage, k, Ñ, Ñ .+ W, W, φ, T)
+  nd = Nodes(storage, k, Ñ, Ñ .+ W, W, φ, T; frames, per=frames == 1 ? typemax(Int) : L3 ÷ frames)
   backend = KA.get_backend(nd.offs)
   gf = KA.zeros(backend, Complex{T}, (fft ? Ñ : map(zero, Ñ))..., L1 * L3)
   gp = KA.zeros(backend, Complex{T}, (Ñ .+ W)..., L1 * L3)
@@ -807,6 +839,8 @@ function Base.:*(p::PrunedFFT, x)
   p.forward && p.last * p.grid
   x
 end
+
+NFFT.core_frames(c::GPUCore) = c.nodes.F
 
 # A copy has its own grids and FFT plans and shares the rest.
 function Base.copy(c::GPUCore{D}) where {D}

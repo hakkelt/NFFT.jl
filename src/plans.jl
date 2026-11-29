@@ -5,7 +5,7 @@
 
 const FastPlan{T,D,R} = Union{NFFTPlan{T,D,R},RNFFTPlan{T,D,R},NFCTPlan{T,D,R},NFSTPlan{T,D,R}}
 
-const NFFT_OPTIONS = (:window, :W, :σ, :fft, :tilesize, :gridsize, :measure)
+const NFFT_OPTIONS = (:window, :W, :σ, :fft, :tilesize, :gridsize, :measure, :frames)
 
 # Candidates timed with `measure = true`.
 const MEASURE_CANDIDATES = 4
@@ -19,17 +19,18 @@ out_ndims(::NTuple{D,Int}, kwargs) where {D} = Val(out_ndims(Val(D), get(kwargs,
 
 function fast_plan(::Type{P}, k::AbstractMatrix, N::NTuple{D,Int}, g::GenericOptions{T}, ::Val{R}=Val(D - length(g.dims) + 1);
                    window=:auto, W=nothing, σ=nothing, fft=nothing, tilesize=nothing, gridsize=nothing,
-                   measure=false) where {P,D,T,R}
+                   measure=false, frames::Integer=1) where {P,D,T,R}
   fft = cpu_options(g.storage, fft, tilesize, gridsize)
   k = fold_nodes(P, k)
-  dims = g.dims; Nd = N[dims]; J = size(k, 2)
+  dims = g.dims; Nd = N[dims]
+  J = frame_nodes(P, k, N, dims, frames)
   kernels = select_kernels(window, W, σ, g.reltol, error_size(P, Nd), J, T; Ncost=Nd, fft,
                            n=measure ? MEASURE_CANDIDATES : 1, storage=g.storage)
   gridsize = check_gridsize(P, gridsize, Nd, kernels)
   NOut = out_size(N, dims, J)
   build((kernel, acc)) = P{T,D,R}(N, input_size(P, N, dims), NOut, dims, to_storage(g.storage, k, T),
     kernel, acc, g, fft, tilesize, gridsize,
-    make_engine(P, k, N, dims, kernel, T, fft, tilesize, gridsize, g.nthreads, g.storage)...)
+    make_engine(P, k, N, dims, kernel, T, fft, tilesize, gridsize, g.nthreads, g.storage; frames)...)
   p = build(kernels[1])
   length(kernels) == 1 && return p
   # measure: the cost model cannot see how fast the FFT is for a particular grid size
@@ -139,11 +140,13 @@ end
 # The plan is set up on the CPU (parameters, binning, window); a device core moves what the
 # transforms need to the device.
 function make_engine(P, k, N, dims, kernel::KernelEntry, ::Type{T}, fft, tilesize, gridsize, nthreads,
-                     storage) where {T}
+                     storage; frames=1) where {T}
   Nd = N[dims]; J = size(k, 2)
   L1, L3 = batch_sizes(N, dims); L = L1 * L3
   k = k isa Array ? k : Array(k)
   check_nodes(P, k)
+  frames > 1 &&
+    return frames_engine(P, k, Nd, kernel, T, fft, tilesize, gridsize, nthreads, storage, L1, L3, frames)
   if !(storage <: Array) || L == 1
     return :single, make_core(P, k, Nd, kernel, T, fft, tilesize, gridsize, nthreads, storage, L1, L3)
   end
@@ -240,7 +243,8 @@ Base.copy(c::Union{NFFTCore,BatchCore,RNFFTCore,RealCore}) = copy_core(c, c.nthr
 # A copy shares the read-only parts of its cores (kernel, correction factors, binned nodes) and
 # gets its own work arrays, so that copies can run concurrently.
 function Base.copy(p::FastPlan)
-  core = p.strategy === :slices ? single_cores(p.core[1], length(p.core)) : copy(p.core)
+  core = p.strategy === :slices ? single_cores(p.core[1], length(p.core)) :
+         p.strategy === :frames ? copy_frames(p.core) : copy(p.core)
   typeof(p)(p.N, p.Nin, p.NOut, p.dims, p.k, p.kernel, p.accuracy, p.options, p.fft, p.tilesize, p.gridsize, p.strategy,
             core)
 end
@@ -248,10 +252,12 @@ end
 function AbstractNFFTs.nodes!(p::FastPlan{T}, k::AbstractMatrix) where {T}
   size(k, 1) == length(p.dims) || throw(DimensionMismatch("nodes must have $(length(p.dims)) rows"))
   k = fold_nodes(typeof(p), k)
+  frames = nframes(p)
+  J = frame_nodes(typeof(p), k, p.N, p.dims, frames)
   p.strategy, p.core = make_engine(typeof(p), k, p.N, p.dims, p.kernel, T, p.fft, p.tilesize, p.gridsize,
-                                                   p.options.nthreads, p.options.storage)
+                                                   p.options.nthreads, p.options.storage; frames)
   p.k = to_storage(p.options.storage, k, T)
-  p.NOut = out_size(p.N, p.dims, size(k, 2))
+  p.NOut = out_size(p.N, p.dims, J)
   p
 end
 
