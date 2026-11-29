@@ -75,6 +75,26 @@ same_kernel(p) = (; window=p.kernel.window, W=p.kernel.W, σ=p.kernel.σ)
     @test relerr(Array(adjoint(p) * arrayType(fHat)), adjoint(pcpu) * fHat) < 100 * eps(T)
   end
 
+  # frames with nodes of their own against the CPU plans
+  @testset "frames $T, N = $N, dims = $dims" for T in floatTypes,
+      (N, dims, F) in [((3, 32, 32, 4), 2:3, 4), ((24, 24, 2, 3), 1:2, 3), ((256, 6), 1:1, 3), ((2, 12, 12, 12, 2), 2:4, 2)]
+    Random.seed!(3)
+    Dd = length(dims)
+    J = 500
+    k = rand(T, Dd, J * F) .- T(1 // 2)
+    reltol = T == Float32 ? 1e-5 : 1e-9
+    p = plan_nfft(k, N; dims, reltol, frames=F, storage=arrayType)
+    pcpu = plan_nfft(k, N; dims, reltol, frames=F, same_kernel(p)...)
+    f = randn(Complex{T}, N)
+    fHat = randn(Complex{T}, size_out(pcpu))
+    @test size_out(p) == size_out(pcpu)
+    @test relerr(Array(p * arrayType(f)), pcpu * f) < 100 * eps(T)
+    @test relerr(Array(adjoint(p) * arrayType(fHat)), adjoint(pcpu) * fHat) < 100 * eps(T)
+    k2 = rand(T, Dd, J * F) .- T(1 // 2)
+    nodes!(p, arrayType(k2)); nodes!(pcpu, k2)
+    @test relerr(Array(p * arrayType(f)), pcpu * f) < 100 * eps(T)
+  end
+
   # real transforms against the CPU plans: RNFFT (real values at the nodes), NFCT, NFST (real data,
   # nodes in [0, 1/2]); with batch dimensions
   @testset "$name $T, N = $N, dims = $dims" for name in ("rnfft", "nfct", "nfst"), T in floatTypes,
